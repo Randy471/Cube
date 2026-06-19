@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Name=MVP1.5Application
+Comment=Launch MVP1.5 Application
+Exec=/CubexApp_MVP/Misc/start_mvp15.sh
+Icon=utilities-terminal
+Terminal=false
+Type=Application
+Categories=Utility;

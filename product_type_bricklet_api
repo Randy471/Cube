@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""
+Read MFC product type for two units using ONLY the Tinkerforge RS485 Bricklet
+API (BrickletRS485) -- no Sensirion driver and no custom SHDLC port.
+
+It implements the minimal SHDLC framing itself (length + checksum + byte
+stuffing on TX, de-stuffing on RX), so it is a clean, reusable bricklet-API
+reader rather than a hardcoded byte string.
+
+Run with Brick Viewer CLOSED (the read callback can only feed one client).
+"""
+
+import time
+import threading
+
+from tinkerforge.ip_connection import IPConnection
+from tinkerforge.bricklet_rs485 import BrickletRS485
+
+HOST = "localhost"
+PORT = 4223
+BAUDRATE = 115200
+SLAVE_ADDRESS = 0x00
+CMD_GET_PRODUCT_TYPE = 0xD0
+PRODUCT_TYPE_SUBCMD = b"\x00"
+RESPONSE_WAIT_S = 2.0
+
+MFC_UIDS = ["2ga9", "2gad"]
+
+# Bytes that must be escaped inside an SHDLC frame.
+SHDLC_SPECIAL = {0x7E, 0x7D, 0x11, 0x13}
+
+
+# --------------------------------------------------------------------------- #
+# SHDLC framing (self-contained)
+# --------------------------------------------------------------------------- #
+def _checksum(byte_list):
+    """SHDLC checksum: bitwise-inverted LSB of the field sum."""
+    return (~(sum(byte_list) & 0xFF)) & 0xFF
+
+
+def _stuff(byte_list):
+    out = []
+    for x in byte_list:
+        if x in SHDLC_SPECIAL:
+            out.append(0x7D)
+            out.append(x ^ 0x20)
+        else:
+            out.append(x)
+    return out
+
+
+def build_request(addr, cmd, data=b""):
+    """MOSI frame: 7E [addr cmd len data... chk] 7E (with byte stuffing)."""
+    core = [addr, cmd, len(data)] + list(data)
+    return [0x7E] + _stuff(core + [_checksum(core)]) + [0x7E]
+
+
+def parse_response(rx):
+    """MISO frame -> (addr, cmd, state, data) or None.
+
+    Response layout after de-stuffing: addr, cmd, state, len, data..., chk.
+    """
+    if rx.count(0x7E) < 2:
+        return None
+    start = rx.index(0x7E)
+    end = len(rx) - 1 - rx[::-1].index(0x7E)
+    body = rx[start + 1:end]
+
+    un = []
+    i = 0
+    while i < len(body):
+        if body[i] == 0x7D and i + 1 < len(body):
+            un.append(body[i + 1] ^ 0x20)
+            i += 2
+        else:
+            un.append(body[i])
+            i += 1
+
+    if len(un) < 5:
+        return None
+    addr, cmd, state, length = un[0], un[1], un[2], un[3]
+    return addr, cmd, state, bytes(un[4:4 + length])
+
+
+# --------------------------------------------------------------------------- #
+# Per-bricklet reader
+# --------------------------------------------------------------------------- #
+class MfcBrickletReader:
+    def __init__(self, uid):
+        self.uid = uid
+        self._rx = bytearray()
+        self._rx_lock = threading.Lock()
+        self.ipcon = IPConnection()
+        self.rs485 = BrickletRS485(uid, self.ipcon)
+
+    def _cb_read(self, message):
+        # message items may be ints or single-character strings
+        with self._rx_lock:
+            for item in message:
+                if isinstance(item, int):
+                    self._rx.append(item & 0xFF)
+                else:
+                    for ch in item:
+                        self._rx.append(ord(ch) & 0xFF)
+
+    def open(self):
+        self.ipcon.connect(HOST, PORT)
+        self.rs485.register_callback(self.rs485.CALLBACK_READ, self._cb_read)
+        self.rs485.enable_read_callback()
+        self.rs485.set_mode(BrickletRS485.MODE_RS485)
+        self.rs485.set_rs485_configuration(
+            BAUDRATE,
+            BrickletRS485.PARITY_NONE,
+            BrickletRS485.STOPBITS_1,
+            BrickletRS485.WORDLENGTH_8,
+            BrickletRS485.DUPLEX_HALF,
+        )
+        time.sleep(0.2)  # let the config settle
+
+    def close(self):
+        try:
+            self.ipcon.disconnect()
+        except Exception:
+            pass
+
+    def _write_all(self, frame):
+        remaining = list(frame)
+        while remaining:
+            written = self.rs485.write(remaining)
+            if not written:
+                time.sleep(0.005)
+                continue
+            remaining = remaining[written:]
+
+    def read_product_type(self):
+        with self._rx_lock:
+            self._rx = bytearray()
+
+        frame = build_request(SLAVE_ADDRESS, CMD_GET_PRODUCT_TYPE,
+                              PRODUCT_TYPE_SUBCMD)
+        self._write_all(frame)
+
+        deadline = time.time() + RESPONSE_WAIT_S
+        while time.time() < deadline:
+            with self._rx_lock:
+                complete = self._rx.count(0x7E) >= 2
+            if complete:
+                break
+            time.sleep(0.01)
+
+        with self._rx_lock:
+            rx = list(self._rx)
+
+        parsed = parse_response(rx)
+        if parsed is None:
+            return None
+        addr, cmd, state, data = parsed
+        if cmd != CMD_GET_PRODUCT_TYPE or (state & 0x7F) != 0:
+            return None
+        return data.split(b"\x00")[0].decode("ascii", "replace")
+
+
+# --------------------------------------------------------------------------- #
+def main():
+    print("Close Brick Viewer before running this test.\n")
+    results = {}
+
+    for uid in MFC_UIDS:
+        print("-----------------------------")
+        print(f"Reading product type from UID: {uid}")
+        reader = MfcBrickletReader(uid)
+        try:
+            reader.open()
+            pt = reader.read_product_type()
+        except Exception as e:
+            print(f"ERROR: {e}")
+            pt = None
+        finally:
+            reader.close()
+
+        results[uid] = pt
+        if pt:
+            print(f"RESULT: PASS - Product Type = {pt}")
+        else:
+            print("RESULT: FAIL - No response")
+        time.sleep(1)
+
+    print("\n=============================")
+    print("Final Summary")
+    print("=============================")
+    for uid, pt in results.items():
+        print(f"{uid}: {'PASS - ' + pt if pt else 'FAIL'}")
+
+
+if __name__ == "__main__":
+    main()
+
